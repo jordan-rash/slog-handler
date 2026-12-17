@@ -123,9 +123,12 @@ func (n *Handler) Handle(ctx context.Context, record slog.Record) error {
 		return nil
 	}
 
-	attrs := n.attrs
+	attrs := make([]slog.Attr, 0, len(n.attrs)+record.NumAttrs())
+	for _, attr := range n.attrs {
+		attrs = append(attrs, resolveAttr(attr))
+	}
 	record.Attrs(func(attr slog.Attr) bool {
-		attrs = append(attrs, attr)
+		attrs = append(attrs, resolveAttr(attr))
 		return true
 	})
 
@@ -244,7 +247,7 @@ func (n *Handler) Handle(ctx context.Context, record slog.Record) error {
 	} else {
 		a_map := make(map[string]any)
 		for _, a := range attrs {
-			a_map[a.Key] = a.Value.Any()
+			a_map[a.Key] = jsonValue(a.Value)
 		}
 
 		l := jsonLog{
@@ -393,6 +396,43 @@ func (n *Handler) UnmarshalJSON(data []byte) error {
 		}
 	}
 	return nil
+}
+
+// resolveAttr resolves LogValuers, including those nested in groups, so
+// handlers never write a value its type asked to replace.
+func resolveAttr(a slog.Attr) slog.Attr {
+	a.Value = a.Value.Resolve()
+	if a.Value.Kind() == slog.KindGroup {
+		group := a.Value.Group()
+		resolved := make([]slog.Attr, len(group))
+		for i, attr := range group {
+			resolved[i] = resolveAttr(attr)
+		}
+		a.Value = slog.GroupValue(resolved...)
+	}
+	return a
+}
+
+// jsonValue maps a resolved value to one encoding/json writes readably: a
+// group becomes an object and an error without MarshalJSON becomes its
+// Error() text, as slog.JSONHandler does.
+func jsonValue(v slog.Value) any {
+	switch v.Kind() {
+	case slog.KindGroup:
+		group := v.Group()
+		m := make(map[string]any, len(group))
+		for _, attr := range group {
+			m[attr.Key] = jsonValue(attr.Value)
+		}
+		return m
+	case slog.KindAny:
+		if err, ok := v.Any().(error); ok {
+			if _, marshals := err.(json.Marshaler); !marshals {
+				return err.Error()
+			}
+		}
+	}
+	return v.Any()
 }
 
 type jsonLog struct {
